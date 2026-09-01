@@ -32,6 +32,11 @@ from account_data import (
 from notifier import ResetNotifier, send_windows_toast
 
 try:
+    import codex_pool  # usage-ranked multi-account headless Codex pool
+except Exception:  # pragma: no cover - the pool layer must never break the GUI
+    codex_pool = None  # type: ignore[assignment]
+
+try:
     import pystray as _pystray
     from PIL import Image as _PILImage
     _TRAY_AVAILABLE = True
@@ -980,6 +985,8 @@ class ProfileSwitcherApp:
         ttk.Label(right, text="Multi-Session (CLI)", foreground="#666").pack(anchor="w")
         self.btn_cli      = ttk.Button(right, text="Launch CLI Session", command=self.launch_cli_session, **W)
         self.btn_cli.pack(pady=2, fill="x")
+        self.btn_pool     = ttk.Button(right, text="Codex Pool…",        command=self.open_codex_pool,    **W)
+        self.btn_pool.pack(pady=2, fill="x")
 
         ttk.Separator(right, orient="horizontal").pack(fill="x", pady=(8, 4))
         ttk.Label(right, text="Notifications", foreground="#666").pack(anchor="w")
@@ -1002,7 +1009,7 @@ class ProfileSwitcherApp:
         state = "disabled" if busy else "!disabled"
         for btn in (self.btn_refresh, self.btn_switch, self.btn_next, self.btn_save,
                     self.btn_newlogin, self.btn_rename, self.btn_note, self.btn_delete,
-                    self.btn_launch, self.btn_stop, self.btn_cli):
+                    self.btn_launch, self.btn_stop, self.btn_cli, self.btn_pool):
             try: btn.state([state])
             except (tk.TclError, AttributeError): pass
         if msg:
@@ -1800,6 +1807,136 @@ class ProfileSwitcherApp:
                 "Tip: open another profile the same way to multitask across accounts.")
 
         self._run_async(work, done, busy_msg=f"Launching CLI session for '{sel.display_name}'…")
+
+    def open_codex_pool(self) -> None:
+        """Manage the usage-ranked headless Codex pool.
+
+        Every codex_pool call is guarded so the pool layer can never break the
+        main window; ranking runs on the app's worker-thread/queue runner.
+        """
+        if codex_pool is None:
+            messagebox.showerror(APP_TITLE, "The Codex pool module is unavailable.")
+            return
+
+        def guard(fn: Any, *args: Any) -> Any:
+            try:
+                return fn(*args)
+            except Exception as exc:  # pool layer must never crash the GUI
+                messagebox.showerror(APP_TITLE, f"Codex pool error:\n{exc}")
+                return None
+
+        def fmt(row: dict) -> str:
+            if row.get("error"):
+                return "probe failed"
+            remaining = row.get("min_remaining")
+            if remaining is None:
+                return "unranked"
+            return f"{remaining:.0f}% left"
+
+        win = tk.Toplevel(self.root)
+        win.title("Codex Pool")
+        win.transient(self.root)
+        win.geometry("460x420")
+
+        ttk.Label(win, text="Accounts in run order (top = tried first)",
+                  font=("Segoe UI", 9, "bold"), padding=(10, 8, 10, 2)).pack(anchor="w")
+
+        body = ttk.Frame(win, padding=(10, 0))
+        body.pack(fill="both", expand=True)
+        listbox = tk.Listbox(body, height=12, activestyle="dotbox")
+        vsb = ttk.Scrollbar(body, orient="vertical", command=listbox.yview)
+        listbox.configure(yscrollcommand=vsb.set)
+        listbox.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="left", fill="y")
+
+        pool_status = tk.StringVar(value="")
+        ttk.Label(win, textvariable=pool_status, foreground="#555",
+                  wraplength=440, anchor="w", padding=(10, 4)).pack(fill="x")
+
+        rows: list[dict] = []
+
+        def render(select: Optional[str] = None) -> None:
+            rows.clear()
+            rows.extend(guard(codex_pool.pool_view) or [])
+            listbox.delete(0, "end")
+            for index, row in enumerate(rows, start=1):
+                listbox.insert("end", f"{index}. {row['name']} — {fmt(row)}")
+            if select is not None:
+                for index, row in enumerate(rows):
+                    if row["name"] == select:
+                        listbox.selection_clear(0, "end")
+                        listbox.selection_set(index)
+                        listbox.see(index)
+                        break
+
+        def selected_name() -> Optional[str]:
+            sel = listbox.curselection()
+            return rows[sel[0]]["name"] if sel else None
+
+        def move(delta: int) -> None:
+            name = selected_name()
+            if not name:
+                return
+            guard(codex_pool.pool_move, name, delta)
+            render(select=name)
+
+        def do_rank() -> None:
+            btn_rank.state(["disabled"])
+            pool_status.set("Probing every account's live usage… this can take a minute.")
+
+            def work() -> dict:
+                try:
+                    return {"ok": True, "result": codex_pool.pool_rank()}
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc)}
+
+            def done(payload: dict) -> None:
+                try:
+                    btn_rank.state(["!disabled"])
+                except tk.TclError:
+                    return  # dialog closed mid-rank
+                if not payload.get("ok"):
+                    pool_status.set(f"Rank failed: {payload.get('error')}")
+                    return
+                result = payload["result"]
+                excluded = result.get("excluded_free", [])
+                order = result.get("order", [])
+                lines: list[str] = []
+                if excluded:
+                    lines.append("Free plan — removed from pool: "
+                                 + ", ".join(r["name"] for r in excluded))
+                    lines.append("")
+                for row in order:
+                    plan = row.get("plan") or "?"
+                    lines.append(f"{row['name']} — {plan} — {fmt(row)}")
+                pool_status.set(
+                    f"Ranked {len(order)} account(s)"
+                    + (f"; excluded {len(excluded)} free" if excluded else "") + ".")
+                render()
+                messagebox.showinfo(APP_TITLE, "Ranked by remaining usage.\n\n" + "\n".join(lines))
+
+            self._run_async(work, done, busy_msg="Ranking Codex pool…")
+
+        def do_install() -> None:
+            path = guard(codex_pool.pool_install_launcher)
+            if path:
+                messagebox.showinfo(
+                    APP_TITLE,
+                    f"Installed the codex-pool launcher:\n{path}\n\n"
+                    "Run headless Codex across the pool with, e.g.:\n"
+                    '  codex-pool exec "your prompt here"')
+
+        controls = ttk.Frame(win, padding=(10, 4, 10, 10))
+        controls.pack(fill="x")
+        btn_rank = ttk.Button(controls, text="Rank by usage", command=do_rank)
+        btn_rank.pack(side="left")
+        ttk.Button(controls, text="Move Up", command=lambda: move(-1)).pack(side="left", padx=(6, 0))
+        ttk.Button(controls, text="Move Down", command=lambda: move(1)).pack(side="left", padx=(6, 0))
+        ttk.Button(controls, text="Install Launcher", command=do_install).pack(side="left", padx=(6, 0))
+        ttk.Button(controls, text="Refresh", command=lambda: render()).pack(side="left", padx=(6, 0))
+        ttk.Button(controls, text="Close", command=win.destroy).pack(side="right")
+
+        render()
 
     def launch_codex(self) -> None:
         if not self.codex_family_name:
