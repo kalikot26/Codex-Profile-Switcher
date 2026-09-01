@@ -445,7 +445,12 @@ def find_codex_app_server(
     return None, f"Codex app-server unavailable: {boundary}"
 
 
-def run_codex_app_server(command: Sequence[str], *, timeout: int = 25) -> LiveUsageResult:
+def run_codex_app_server(
+    command: Sequence[str],
+    *,
+    timeout: int = 25,
+    env: Optional[Mapping[str, str]] = None,
+) -> LiveUsageResult:
     """Run one bounded, sequential stdio JSONL account/rate-limit exchange.
 
     Each request is flushed and acknowledged before the next request is sent.
@@ -535,6 +540,7 @@ def run_codex_app_server(command: Sequence[str], *, timeout: int = 25) -> LiveUs
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            env=env,
             creationflags=_WINDOWS_HIDE if os.name == "nt" else 0,
         )
         if process.stdout is None or process.stderr is None:
