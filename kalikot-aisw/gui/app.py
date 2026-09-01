@@ -20,6 +20,15 @@ from typing import Any, Optional
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
+from account_data import (
+    LiveUsageResult,
+    choose_live_usage,
+    choose_refresh_target,
+    fetch_official_live_usage,
+    load_profile_metadata,
+    parse_codex_profiles_status,
+    refresh_status_message,
+)
 from notifier import ResetNotifier, send_windows_toast
 
 try:
@@ -96,12 +105,13 @@ def _load_json(path: Path) -> dict:
     except Exception:
         return {}
 
-def _save_json(path: Path, data: dict) -> None:
+def _save_json(path: Path, data: dict) -> bool:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        return True
     except OSError:
-        pass
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -396,68 +406,6 @@ def _read_auth(path: Path) -> dict:
         }
     except Exception:
         return {}
-
-
-def _status_is_dead_token(status: Any) -> bool:
-    """Detect a dead/stale refresh token in a codex-profiles status JSON result.
-
-    OpenAI returns 'app_session_terminated' / 'session has ended' when the stored
-    refresh token was already rotated elsewhere (e.g. used in a CLI session) — the
-    profile must be re-logged-in; no code can revive it.
-    """
-    try:
-        prof = None
-        if isinstance(status, dict):
-            if status.get("profiles"):
-                prof = status["profiles"][0]
-            elif "id" in status or "error" in status:
-                prof = status
-        if not prof:
-            return False
-        err = prof.get("error") or {}
-        blob = f"{err.get('summary', {}).get('message', '')} {err.get('detail', '')}"
-        markers = ("app_session_terminated", "session has ended",
-                   "session_terminated", "token_invalidated", "already been used")
-        return any(m in blob for m in markers)
-    except Exception:
-        return False
-
-
-def _resolve_codex_id(aisw_name: str) -> Optional[str]:
-    """Map an aisw profile name → codex-profiles ID by matching account_id.
-
-    Both tools store the same account_id inside their respective auth/profile
-    files.  Comparing them lets us link aisw 'corrin' → codex-profiles
-    'corinnegsadierh@outlook.com-plus' without any user input.
-
-    The result is cached in META_FILE so this lookup only runs once per profile.
-    """
-    aisw_auth_file = AISW_HOME / "profiles" / "codex" / aisw_name / "auth.json"
-    if not aisw_auth_file.exists():
-        return None
-    try:
-        aisw_data  = json.loads(aisw_auth_file.read_text(encoding="utf-8"))
-        account_id = (aisw_data.get("tokens") or {}).get("account_id", "")
-        if not account_id:
-            return None
-    except Exception:
-        return None
-
-    cdp_dir = CODEX_HOME / "profiles"
-    if not cdp_dir.exists():
-        return None
-    skip = {"profiles.json", "update.json", "profiles.lock"}
-    for f in cdp_dir.glob("*.json"):
-        if f.name in skip:
-            continue
-        try:
-            cdp_data       = json.loads(f.read_text(encoding="utf-8"))
-            cdp_account_id = (cdp_data.get("tokens") or {}).get("account_id", "")
-            if cdp_account_id and cdp_account_id == account_id:
-                return f.stem          # e.g. "corinnegsadierh@outlook.com-plus"
-        except Exception:
-            continue
-    return None
 
 
 def _cli_search_dirs() -> list[Path]:
@@ -1096,9 +1044,10 @@ class ProfileSwitcherApp:
             return "▸"
         return ""
 
-    def _refresh_tree(self) -> None:
-        sel = self.tree.selection()
-        sel_name = self.tree.item(sel[0], "values")[1] if sel else None
+    def _refresh_tree(self, select_name: Optional[str] = None) -> None:
+        if select_name is None:
+            sel = self.tree.selection()
+            select_name = self.tree.item(sel[0], "values")[1] if sel else None
 
         self.tree.delete(*self.tree.get_children())
         active = next((p.name for p in self.profiles if p.is_active), None)
@@ -1115,7 +1064,7 @@ class ProfileSwitcherApp:
                                    values=(self._row_marker(p), p.name, self._status_text(p),
                                            note, email_disp),
                                    tags=((tag,) if tag else ()))
-            if p.name == sel_name:
+            if p.name == select_name:
                 new_sel = iid
 
         if new_sel:
@@ -1168,7 +1117,7 @@ class ProfileSwitcherApp:
             disp = mask_email(email) if self.hide_emails.get() else email
             self._email_lbl.configure(text=disp)
         else:
-            self._email_lbl.configure(text="—  (refresh to load)")
+            self._email_lbl.configure(text="—  (not found in saved auth)")
 
         # Plan
         plan = p.plan or self.meta.get(p.name, {}).get("plan", "")
@@ -1262,10 +1211,11 @@ class ProfileSwitcherApp:
     # -----------------------------------------------------------------
 
     def refresh(self) -> None:
-        """List all profiles (local, no API) + fetch usage for selected profile only.
+        """Refresh local metadata and live usage for the active selection only.
 
-        Never touches non-selected profiles' tokens — doing so causes the
-        'app_session_terminated' / 'refresh token already used' errors.
+        Every profile's email/plan comes from its saved aisw auth.json.  Only the
+        active profile may reach a live usage provider; non-active profiles stay
+        cache-only to avoid rotating a stored refresh token.
         """
         sel = self._selected_profile()
         sel_name = sel.name if sel else None
@@ -1277,112 +1227,101 @@ class ProfileSwitcherApp:
                 # stderr carries the real reason (e.g. "aisw.exe not found in PATH")
                 raise RuntimeError(err or out or "aisw list failed")
             profs, active = _parse_aisw_profiles(out)
+            target_name = choose_refresh_target(
+                sel_name, (profile.name for profile in profs), active
+            )
+            target = next((p for p in profs if p.name == target_name), None)
 
-            # 2 — usage only for selected profile
-            usage_data: Optional[dict] = None
-            if sel_name:
-                # find the selected profile in aisw; if it's active we can get
-                # live usage via codex-profiles (which reads the same auth.json)
-                target = next((p for p in profs if p.name == sel_name), None)
-                if target and target.is_active:
-                    # active profile: fetch live usage via codex-profiles status
-                    rc2, out2, _ = run_cdp(["list", "--json"])
-                    if rc2 == 0 and out2.strip():
-                        try:
-                            cdp_data = json.loads(out2)
-                            cur = next((p for p in cdp_data.get("profiles", [])
-                                        if p.get("is_current")), None)
-                            if cur:
-                                # store email/plan in meta
-                                meta = _load_json(META_FILE)
-                                meta.setdefault(sel_name, {})
-                                meta[sel_name]["email"]     = cur.get("email", "")
-                                meta[sel_name]["codex_id"]  = cur.get("id", "")
-                                meta[sel_name]["plan"]      = cur.get("plan", "")
-                                _save_json(META_FILE, meta)
+            # 2 — enrich every saved profile locally.  This is independent of
+            # codex-profiles, the Codex CLI, network state, and token freshness.
+            meta = load_profile_metadata(
+                (profile.name for profile in profs),
+                _load_json(META_FILE),
+                AISW_HOME / "profiles" / "codex",
+            )
+            meta_persisted = _save_json(META_FILE, meta)
 
-                                # fetch usage — use --id when saved, plain status when not
-                                # IMPORTANT: for the ACTIVE profile always use the
-                                # bare `status --json` (no --id).  That reads the LIVE
-                                # ~/.codex/auth.json — the true current token.  Using
-                                # --id would read codex-profiles' STORED copy, which can
-                                # be a stale/dead snapshot and falsely report
-                                # 'app_session_terminated' even right after a fresh login.
-                                rc3, out3, _ = run_cdp(["status", "--json"])
-                                if rc3 == 0 and out3.strip():
-                                    usage_data = json.loads(out3)
-                        except Exception:
-                            pass
-                elif target and not target.is_active:
-                    # SAFETY: do NOT make a live API call for a non-active account.
-                    #
-                    # The only way to query a non-active account's usage is with its
-                    # token — and if that token's short-lived access JWT has expired,
-                    # the query triggers a REFRESH that rotates the refresh token
-                    # server-side.  Because aisw and codex-profiles keep SEPARATE
-                    # token stores, that rotation desyncs aisw's copy → the account
-                    # dies on the next switch.  In other words, "refresh to peek at a
-                    # non-active account" could silently kill it.
-                    #
-                    # Instead we show the last CACHED usage (captured while it WAS
-                    # active) plus a local read of the aisw access-token expiry — no
-                    # network call, no rotation, no risk.  Live usage is shown the
-                    # moment you switch to the account.
-                    usage_data = None  # signal: use cache + token-health only
+            # 3 — live usage only for the active selected account.  Prefer the
+            # official app-server and retain codex-profiles solely as an optional
+            # compatibility fallback.
+            live_result: Optional[LiveUsageResult] = None
+            if target and target.is_active:
+                if not _live_matches_profile(target.name):
+                    live_result = LiveUsageResult(
+                        error=(
+                            "active aisw profile does not match the live Codex auth; "
+                            "usage was not queried"
+                        )
+                    )
+                else:
+                    official = fetch_official_live_usage()
+                    attempts = [official]
+                    if not official.has_usable_usage:
+                        rc2, out2, err2 = run_cdp(["status", "--json"])
+                        if rc2 == 0 and out2.strip():
+                            try:
+                                compatibility = parse_codex_profiles_status(json.loads(out2))
+                            except json.JSONDecodeError:
+                                compatibility = LiveUsageResult(
+                                    provider="codex-profiles",
+                                    error="codex-profiles returned malformed JSON",
+                                )
+                        else:
+                            compatibility = LiveUsageResult(
+                                provider="codex-profiles",
+                                error=(err2 or out2 or "codex-profiles is not installed"),
+                            )
+                        attempts.append(compatibility)
+                    live_result = choose_live_usage(attempts)
 
-            return {"profs": profs, "active": active,
-                    "usage": usage_data, "sel_name": sel_name,
-                    "non_active": bool(sel_name and target and not target.is_active)}
+            return {
+                "profs": profs,
+                "active": active,
+                "target_name": target_name,
+                "target_is_active": bool(target and target.is_active),
+                "meta": meta,
+                "meta_persisted": meta_persisted,
+                "live_result": live_result,
+            }
 
         def done(r: dict) -> None:
-            self.meta = _load_json(META_FILE)
+            self.meta = r["meta"]
             self.profiles = r["profs"]
+            target_name = r["target_name"]
+            live_result: Optional[LiveUsageResult] = r["live_result"]
 
-            # Merge usage into the selected profile object
-            sel_name_ = r["sel_name"]
-            usage     = r["usage"]
+            # Apply local email/plan immediately for every profile.
+            for p in self.profiles:
+                entry = self.meta.get(p.name, {})
+                p.email = entry.get("email") or None
+                p.plan = entry.get("plan") or None
 
-            # Record whether the selected profile's token is dead (needs re-login)
-            if sel_name_ and usage is not None:
-                dead = _status_is_dead_token(usage)
-                meta = _load_json(META_FILE)
-                meta.setdefault(sel_name_, {})["stale"] = dead
-                _save_json(META_FILE, meta)
-                self.meta = meta
-
-            if sel_name_ and usage:
-                for p in self.profiles:
-                    if p.name == sel_name_:
-                        raw_prof = None
-                        if isinstance(usage, dict):
-                            if "profiles" in usage and usage["profiles"]:
-                                raw_prof = usage["profiles"][0]
-                            elif "id" in usage:
-                                raw_prof = usage
-                        if raw_prof:
-                            u = raw_prof.get("usage") or {}
-                            p.email = raw_prof.get("email")
-                            p.plan  = raw_prof.get("plan")
-                            for bkt in u.get("buckets", []) or []:
-                                if bkt.get("five_hour") and p.five_hour is None:
-                                    p.five_hour = bkt["five_hour"]
-                                if bkt.get("weekly") and p.weekly is None:
-                                    p.weekly = bkt["weekly"]
-                            # update notifier
-                            reset_at = (p.five_hour or {}).get("reset_at")
-                            self.notifier.update_profile(
-                                profile_id=sel_name_,
-                                label=p.label,
-                                email=p.email,
-                                five_hour_reset_at=int(reset_at) if reset_at else None,
-                            )
-                            # cache it
-                            self.usage_cache[sel_name_] = {
-                                "refreshed_at": time.time(), "raw": raw_prof,
-                                "five_hour": p.five_hour, "weekly": p.weekly,
-                            }
-                            _save_json(CACHE_FILE, self.usage_cache)
-                        break
+            target = next((p for p in self.profiles if p.name == target_name), None)
+            if target and live_result:
+                if live_result.email:
+                    target.email = live_result.email
+                if live_result.plan:
+                    target.plan = live_result.plan
+                if live_result.stale is not None:
+                    self.meta.setdefault(target.name, {})["stale"] = live_result.stale
+                    _save_json(META_FILE, self.meta)
+                if live_result.has_usable_usage:
+                    target.five_hour = live_result.five_hour
+                    target.weekly = live_result.weekly
+                    reset_at = (target.five_hour or {}).get("reset_at")
+                    self.notifier.update_profile(
+                        profile_id=target.name,
+                        label=target.label,
+                        email=target.email,
+                        five_hour_reset_at=int(reset_at) if reset_at else None,
+                    )
+                    self.usage_cache[target.name] = {
+                        "refreshed_at": time.time(),
+                        "provider": live_result.provider,
+                        "five_hour": target.five_hour,
+                        "weekly": target.weekly,
+                    }
+                    _save_json(CACHE_FILE, self.usage_cache)
 
             # Apply cached usage to ALL profiles (incl. the selected non-active one),
             # filling only fields not already set by the live active check.
@@ -1393,36 +1332,25 @@ class ProfileSwitcherApp:
                         p.five_hour = cached.get("five_hour")
                     if p.weekly is None:
                         p.weekly = cached.get("weekly")
-                meta_entry = self.meta.get(p.name, {})
-                if not p.email and meta_entry.get("email"):
-                    p.email = meta_entry["email"]
-                if not p.plan and meta_entry.get("plan"):
-                    p.plan = meta_entry["plan"]
 
-            self._refresh_tree()
+            self._refresh_tree(select_name=target_name)
             self._check_codex_state_async()
             self._update_next_reset_label()
 
-            sel_p = next((p for p in self.profiles if p.name == sel_name_), None)
-            if sel_p:
-                self._render_detail(sel_p)
-            if r.get("non_active"):
-                cached = self.usage_cache.get(sel_name_, {})
-                when = cached.get("refreshed_at")
-                if when:
-                    self.status_var.set(
-                        f"'{sel_name_}' is not active — showing CACHED usage "
-                        f"(from {fmt_relative(when)}). Switch to it for live usage.")
-                else:
-                    self.status_var.set(
-                        f"'{sel_name_}' is not active — no cached usage yet. "
-                        "Switch to it once to capture live usage (safely).")
-            elif sel_name_:
-                self.status_var.set(
-                    f"Refreshed '{sel_name_}' live usage + {len(self.profiles)} profiles.")
-            else:
-                self.status_var.set(
-                    f"{len(self.profiles)} profile(s). Select one & Refresh for usage.")
+            if target:
+                self._render_detail(target)
+            cached_at = None
+            if target_name and not r["target_is_active"]:
+                cached_at = self.usage_cache.get(target_name, {}).get("refreshed_at")
+            self.status_var.set(refresh_status_message(
+                profile_count=len(self.profiles),
+                target_name=target_name,
+                target_is_active=r["target_is_active"],
+                live_result=live_result,
+                cached_at=cached_at,
+                metadata_persisted=r["meta_persisted"],
+                relative_time=fmt_relative(cached_at) if cached_at else None,
+            ))
 
         self._run_async(work, done, busy_msg="Refreshing…")
 
@@ -1607,23 +1535,13 @@ class ProfileSwitcherApp:
                                      "--non-interactive", "--quiet"])
             if rc != 0:
                 raise RuntimeError(err or out or "aisw add failed")
-            # Capture email from current auth state and store in meta
-            try:
-                rc2, out2, _ = run_cdp(["list", "--json"])
-                if rc2 == 0:
-                    cur = next((p for p in json.loads(out2).get("profiles", [])
-                                if p.get("is_current")), None)
-                    if cur:
-                        meta = _load_json(META_FILE)
-                        meta[name] = {
-                            "email":    cur.get("email", ""),
-                            "codex_id": cur.get("id", ""),
-                            "plan":     cur.get("plan", ""),
-                            "stale":    False,   # fresh credentials just captured
-                        }
-                        _save_json(META_FILE, meta)
-            except Exception:
-                pass
+            # Capture display metadata directly from the new aisw auth snapshot.
+            meta = load_profile_metadata(
+                [name], _load_json(META_FILE), AISW_HOME / "profiles" / "codex"
+            )
+            meta.setdefault(name, {})["stale"] = False
+            if not _save_json(META_FILE, meta):
+                raise RuntimeError("Profile saved, but its display metadata cache could not be written")
             return out
 
         def done(_: str) -> None:
