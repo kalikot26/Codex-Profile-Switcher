@@ -110,12 +110,38 @@ class EnsureInstanceTests(PoolTestBase):
             {"account": "alpha", "refreshed": True},  # never clobbered by the store
         )
 
-    def test_copies_base_config_when_missing(self) -> None:
+    def test_writes_marked_minimal_config_never_copying_base(self) -> None:
         self.make_store(["alpha"])
+        # A base config exists but must NOT be copied — it routes through the proxy.
         self.codex.mkdir(parents=True, exist_ok=True)
         (self.codex / "config.toml").write_text("model = 'x'", encoding="utf-8")
         home = codex_pool.ensure_instance("alpha")
-        self.assertEqual((home / "config.toml").read_text(), "model = 'x'")
+        config = (home / "config.toml").read_text(encoding="utf-8")
+        self.assertIn("codex-pool minimal config", config)
+        self.assertIn('preferred_auth_method = "chatgpt"', config)
+        self.assertNotIn("model = 'x'", config)  # base config never copied in
+
+    def test_overwrites_unmarked_config(self) -> None:
+        self.make_store(["alpha"])
+        home = codex_pool.ensure_instance("alpha")
+        config_path = home / "config.toml"
+        # A stale unmarked copy (e.g. a proxy-routed base config) gets replaced.
+        config_path.write_text("model = 'stale'\n", encoding="utf-8")
+        codex_pool.ensure_instance("alpha")
+        config = config_path.read_text(encoding="utf-8")
+        self.assertIn("codex-pool minimal config", config)
+        self.assertNotIn("stale", config)
+
+    def test_preserves_marked_config(self) -> None:
+        self.make_store(["alpha"])
+        home = codex_pool.ensure_instance("alpha")
+        config_path = home / "config.toml"
+        # A marked config (possibly hand-tuned) is left untouched on re-seed.
+        marked = ('# codex-pool minimal config (managed)\n'
+                  'preferred_auth_method = "chatgpt"\nmodel = "gpt-5"\n')
+        config_path.write_text(marked, encoding="utf-8")
+        codex_pool.ensure_instance("alpha")
+        self.assertEqual(config_path.read_text(encoding="utf-8"), marked)
 
 
 class RankTests(PoolTestBase):
@@ -243,6 +269,13 @@ class LauncherTests(PoolTestBase):
         self.assertIn("auth.json", ps1)                       # inline auth copy
         self.assertIn(".aisw", ps1)
         self.assertIn(str(self.order_file), ps1)              # injected order path
+        # Hotfix parity: stdin-close, non-fatal native stderr, and the
+        # pool-managed minimal config replacing the proxy-routed base copy.
+        self.assertIn("$null |", ps1)                         # close codex's stdin
+        self.assertIn("ErrorActionPreference = 'Continue'", ps1)  # native stderr not fatal
+        self.assertIn("codex-pool minimal config", ps1)       # minimal config marker
+        self.assertIn("preferred_auth_method", ps1)
+        self.assertNotIn("Copy-Item -LiteralPath $BaseConfig", ps1)  # proxy-routed copy gone
 
         cmd = cmd_path.read_text(encoding="utf-8")
         self.assertIn("codex-pool.ps1", cmd)

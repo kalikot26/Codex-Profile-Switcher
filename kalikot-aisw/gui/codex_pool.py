@@ -54,8 +54,8 @@ _LIMIT_REGEX = (
 # Self-contained PowerShell launcher — pure PowerShell, no python dependency.
 # @@ORDERJSON@@ is replaced with the absolute order-file path at install time.
 # For each account in the order it inlines the instance-home preparation (mkdir
-# + copy the stored auth.json if the instance lacks one + copy the base
-# config.toml if missing), points CODEX_HOME at that instance, and runs codex
+# + copy the stored auth.json if the instance lacks one + write the pool-managed
+# minimal config), points CODEX_HOME at that instance, and runs codex
 # with all args passed through. A usage/rate-limit-looking result fails over to
 # the next account; any other result is returned as-is, never masked.
 _LAUNCHER_PS1 = r"""# codex-pool.ps1 — run codex across a usage-ranked pool of isolated logins.
@@ -103,14 +103,22 @@ foreach ($name in $accounts) {
             Copy-Item -LiteralPath $srcAuth -Destination $instAuth -ErrorAction SilentlyContinue
         }
     }
+    # Pool instances use a MINIMAL config: direct OpenAI with this instance's own
+    # auth.json. Copying the base config routes through the local opencodex proxy
+    # (127.0.0.1:10100) and bypasses per-account auth entirely.
     $instConfig = Join-Path $instance 'config.toml'
-    if ((-not (Test-Path -LiteralPath $instConfig)) -and (Test-Path -LiteralPath $BaseConfig)) {
-        Copy-Item -LiteralPath $BaseConfig -Destination $instConfig -ErrorAction SilentlyContinue
+    $poolConfig = "# codex-pool minimal config (managed - do not point at a proxy)`npreferred_auth_method = `"chatgpt`"`n"
+    $current = if (Test-Path -LiteralPath $instConfig) { Get-Content -LiteralPath $instConfig -Raw -ErrorAction SilentlyContinue } else { '' }
+    if ($current -notmatch 'codex-pool minimal config') {
+        Set-Content -LiteralPath $instConfig -Value $poolConfig -NoNewline -ErrorAction SilentlyContinue
     }
 
     $env:CODEX_HOME = $instance
-    $lastOutput = (& $Codex @args 2>&1 | Out-String)
+    # Native stderr must not throw under 'Stop' (codex writes progress to stderr).
+    $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $lastOutput = ($null | & $Codex @args 2>&1 | Out-String)
     $lastCode = $LASTEXITCODE
+    $ErrorActionPreference = $eap
     if ($lastOutput -match $LimitRe) {
         [Console]::Error.WriteLine("codex-pool: '$name' limit hit, failing over")
         continue
@@ -225,12 +233,26 @@ def pool_view() -> list[dict[str, Any]]:
     return rows
 
 
+# Pool instances run a MINIMAL config: direct per-account auth via this
+# instance's own auth.json. The base ~/.codex/config.toml routes model calls
+# through the local opencodex proxy (127.0.0.1:10100), bypassing per-account
+# auth — so it is never copied in. The marker lets a re-seed tell a pool-managed
+# config (leave it) from a stale base-config copy (overwrite it). Kept byte-for-
+# byte identical to what the ps1 launcher writes.
+_POOL_CONFIG_MARKER = "codex-pool minimal config"
+_POOL_CONFIG = (
+    "# codex-pool minimal config (managed - do not point at a proxy)\n"
+    'preferred_auth_method = "chatgpt"\n'
+)
+
+
 def ensure_instance(name: str) -> Path:
     """Create / seed an isolated CODEX_HOME for a pool account and return it.
 
     Copies the stored auth.json in only when the instance has none (never
     overwrites an instance's existing auth.json — it may hold refreshed tokens
-    newer than the store) and copies the base config.toml only when missing.
+    newer than the store) and writes the pool-managed minimal config unless the
+    instance's config already carries the pool marker.
     """
     home = INSTANCES_DIR / name
     home.mkdir(parents=True, exist_ok=True)
@@ -242,10 +264,13 @@ def ensure_instance(name: str) -> Path:
             shutil.copy2(src_auth, dest_auth)
 
     dest_config = home / "config.toml"
-    base_config = CODEX_HOME / "config.toml"
-    if base_config.exists() and not dest_config.exists():
+    try:
+        current = dest_config.read_text(encoding="utf-8") if dest_config.exists() else ""
+    except OSError:
+        current = ""
+    if _POOL_CONFIG_MARKER not in current:
         try:
-            shutil.copy2(base_config, dest_config)
+            dest_config.write_text(_POOL_CONFIG, encoding="utf-8")
         except OSError:
             pass
 
