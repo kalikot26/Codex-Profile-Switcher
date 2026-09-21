@@ -73,6 +73,16 @@ class ShimTestBase(unittest.TestCase):
 
 
 class ListTests(ShimTestBase):
+    def test_version_and_capabilities_machine_contract(self) -> None:
+        rc, out, err = self.cli("version", "--json")
+        self.assertEqual(rc, 0, err)
+        version = json.loads(out)
+        self.assertEqual(version["runtime"], "kalikot-python-fallback")
+        rc, out, err = self.cli("capabilities", "--json")
+        self.assertEqual(rc, 0, err)
+        tools = json.loads(out)["tools"]
+        self.assertEqual(set(tools), {"claude", "codex", "antigravity"})
+
     def test_json_schema_exact_keys(self) -> None:
         self.write_config("006", {
             "Huy": {"added_at": "t", "auth_method": "o_auth",

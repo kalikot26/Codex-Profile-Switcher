@@ -12,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -30,6 +30,24 @@ from account_data import (
     refresh_status_message,
 )
 from notifier import ResetNotifier, send_windows_toast
+from provider_engine import (
+    FallbackEngine,
+    ProfileRecord,
+    ProviderEngine,
+    install_release,
+    latest_release,
+    parse_semver,
+)
+from provider_sessions import (
+    antigravity_pids,
+    cli_version,
+    install_cli as install_provider_cli,
+    launch_cli as launch_provider_cli,
+    run_login as run_provider_login,
+    stop_all_antigravity,
+    stop_tracked_session,
+    tracked_session_running,
+)
 
 try:
     import codex_pool  # usage-ranked multi-account headless Codex pool
@@ -47,7 +65,7 @@ except ImportError:
 
 
 APP_TITLE  = "Kalikot Profile Switcher"
-APP_VER    = "2.0 (aisw)"
+APP_VER    = "3.0 (aisw multi-provider)"
 
 
 # ---------------------------------------------------------------------------
@@ -63,6 +81,8 @@ ICON_PATH     = _resource_path("app.ico")
 CACHE_DIR     = Path.home() / ".kalikot-profile-switcher"
 CACHE_FILE    = CACHE_DIR / "usage-cache.json"
 META_FILE     = CACHE_DIR / "aisw-meta.json"   # aisw-name → {email, codex_id, plan}
+PROVIDER_META_FILE = CACHE_DIR / "provider-meta.json"
+UPDATE_CACHE_FILE  = CACHE_DIR / "aisw-update.json"
 INSTANCES_DIR = CACHE_DIR / "instances"        # per-profile isolated CODEX_HOME dirs
 TOKEN_LOG     = CACHE_DIR / "token-activity.jsonl"  # diagnostic: every token rotation
 
@@ -192,6 +212,19 @@ def _kill_codex() -> None:
     except Exception:
         pass
     time.sleep(0.8)
+
+
+def _stop_codex_and_prove(timeout: float = 6.0) -> None:
+    """Stop Codex and fail closed before any credential mutation."""
+    if not _is_codex_running():
+        return
+    _kill_codex()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _is_codex_running():
+            return
+        time.sleep(0.25)
+    raise RuntimeError("Codex is still running; credentials were not changed.")
 
 def _launch_desktop_app(family_name: Optional[str]) -> None:
     """Launch the Codex/ChatGPT desktop app. Windows: Appx AUMID; macOS: bundle id."""
@@ -731,8 +764,15 @@ def _parse_aisw_profiles(raw: str) -> tuple[list[Profile], Optional[str]]:
     """Parse `aisw list --json` → (profiles, active_name)."""
     try:
         data   = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get("codex"), dict):
+            raise ValueError("missing codex object")
         codex  = data.get("codex", {})
         active = codex.get("active")
+        if active is not None and not isinstance(active, str):
+            raise ValueError("codex.active must be a string or null")
+        rows = codex.get("profiles")
+        if not isinstance(rows, list):
+            raise ValueError("codex.profiles must be a list")
         profs  = [
             Profile(
                 name=p.get("name", ""),
@@ -740,11 +780,14 @@ def _parse_aisw_profiles(raw: str) -> tuple[list[Profile], Optional[str]]:
                 auth=p.get("auth", "oauth"),
                 is_active=(p.get("name") == active),
             )
-            for p in codex.get("profiles", [])
+            for p in rows
+            if isinstance(p, dict) and isinstance(p.get("name"), str) and p.get("name")
         ]
+        if len(profs) != len(rows):
+            raise ValueError("codex.profiles contains an invalid profile")
         return profs, active
-    except Exception:
-        return [], None
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise ValueError(f"aisw list returned incompatible JSON: {exc}") from exc
 
 
 def _valid_name(name: str) -> bool:
@@ -799,8 +842,8 @@ class ProfileSwitcherApp:
     def __init__(self, root: tk.Tk, mutex_handle: int = -1) -> None:
         self.root = root
         self.root.title(f"{APP_TITLE}  •  {APP_VER}")
-        self.root.geometry("760x620")
-        self.root.minsize(680, 540)
+        self.root.geometry("860x680")
+        self.root.minsize(760, 580)
 
         if ICON_PATH.exists():
             try: self.root.iconbitmap(str(ICON_PATH))
@@ -808,10 +851,13 @@ class ProfileSwitcherApp:
 
         self.profiles:   list[Profile] = []
         self.meta:       dict = _load_json(META_FILE)   # aisw-name → {email, codex_id, plan}
+        self.provider_meta: dict = _load_json(PROVIDER_META_FILE)
         self.usage_cache: dict = _load_json(CACHE_FILE)
         self.busy = False
         self.result_queue: queue.Queue = queue.Queue()
         self.codex_family_name: Optional[str] = None
+        self.provider_engine = ProviderEngine(AISW_PREFIX, FallbackEngine())
+        self.provider_tabs: dict[str, dict[str, Any]] = {}
 
         self._mutex_handle = mutex_handle
         self._ipc_stop     = threading.Event()
@@ -842,6 +888,9 @@ class ProfileSwitcherApp:
         self.root.after(500,  self._check_and_notify)
         self.root.after(800,  self._periodic_config_sanitize)  # repair config early + every 60s
         self.root.after(1200, self._poll_token_activity)       # diagnostic token-rotation logger
+        self.root.after(250, lambda: self.refresh_provider("claude"))
+        self.root.after(350, lambda: self.refresh_provider("antigravity"))
+        self.root.after(1800, self._start_update_check)
         # NOTE: no periodic heartbeat cleanup — mutating Codex global state while
         # Codex runs kills the session. Cleanup happens ONLY during switch/launch,
         # after Codex has been stopped.
@@ -856,8 +905,13 @@ class ProfileSwitcherApp:
         try: style.theme_use("vista" if os.name == "nt" else style.theme_use())
         except tk.TclError: pass
 
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill="both", expand=True)
+        codex_root = ttk.Frame(self.notebook)
+        self.notebook.add(codex_root, text="Codex / ChatGPT")
+
         # ── 1. Top info bar ───────────────────────────────────────────
-        top = ttk.Frame(self.root, padding=(10, 5))
+        top = ttk.Frame(codex_root, padding=(10, 5))
         top.pack(fill="x", side="top")
         ttk.Label(top, text="Active:").pack(side="left")
         ttk.Label(top, textvariable=self.active_var,
@@ -867,18 +921,18 @@ class ProfileSwitcherApp:
         self._codex_lbl.pack(side="left", padx=(4, 0))
         ttk.Checkbutton(top, text="Hide emails", variable=self.hide_emails,
                         command=self._refresh_tree).pack(side="right")
-        ttk.Separator(self.root, orient="horizontal").pack(fill="x", side="top")
+        ttk.Separator(codex_root, orient="horizontal").pack(fill="x", side="top")
 
         # ── 4. Status / next-reset bar (pack BEFORE middle so it anchors bottom) ──
-        ttk.Label(self.root, textvariable=self.status_var,
+        ttk.Label(codex_root, textvariable=self.status_var,
                   relief="flat", anchor="w", padding=(8, 3)).pack(fill="x", side="bottom")
-        ttk.Label(self.root, textvariable=self.next_reset_var,
+        ttk.Label(codex_root, textvariable=self.next_reset_var,
                   foreground="#777", font=("Segoe UI", 8),
                   anchor="w", padding=(8, 1)).pack(fill="x", side="bottom")
-        ttk.Separator(self.root, orient="horizontal").pack(fill="x", side="bottom")
+        ttk.Separator(codex_root, orient="horizontal").pack(fill="x", side="bottom")
 
         # ── 3. Detail panel (pack BEFORE paned so it anchors just above status) ──
-        detail = ttk.LabelFrame(self.root, text="Selected Profile", padding=(10, 6))
+        detail = ttk.LabelFrame(codex_root, text="Selected Profile", padding=(10, 6))
         detail.pack(fill="x", side="bottom", padx=8, pady=(0, 4))
 
         # Row 1: email + plan
@@ -918,7 +972,7 @@ class ProfileSwitcherApp:
         self._wk_lbl.pack(side="left", padx=(8, 0))
 
         # ── 2. Middle: profile list (left) + actions (right) ─────────
-        pw = ttk.PanedWindow(self.root, orient="horizontal")
+        pw = ttk.PanedWindow(codex_root, orient="horizontal")
         pw.pack(fill="both", expand=True, padx=8, pady=(6, 0), side="top")
 
         # Left pane — profile list (full height, no detail panel inside)
@@ -1000,6 +1054,472 @@ class ProfileSwitcherApp:
         self.btn_doctor   = ttk.Button(right, text="Run Doctor",        command=self.run_doctor,        **W)
         self.btn_doctor.pack(pady=2, fill="x")
 
+        self._build_provider_tab("claude", "Claude Code")
+        self._build_provider_tab("antigravity", "Google / Antigravity")
+
+    def _build_provider_tab(self, provider: str, title: str) -> None:
+        frame = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(frame, text=title)
+        status = tk.StringVar(value="Checking runtime…")
+        banner = (
+            "Each Claude profile has a private CLAUDE_CONFIG_DIR. Concurrent sessions are safe."
+            if provider == "claude" else
+            "Personal Google accounts use Antigravity. Multiple terminals may share the active account; switching accounts stops all agy sessions first."
+        )
+        ttk.Label(frame, text=banner, foreground="#7a4f00" if provider == "antigravity" else "#2e5d34",
+                  wraplength=780, padding=(2, 2, 2, 8)).pack(fill="x")
+        prereq = ttk.Frame(frame)
+        prereq.pack(fill="x", pady=(0, 6))
+        ttk.Label(prereq, textvariable=status).pack(side="left")
+        ttk.Button(prereq, text="Install / Upgrade CLI",
+                   command=lambda p=provider: self.install_provider(p)).pack(side="right")
+
+        body = ttk.PanedWindow(frame, orient="horizontal")
+        body.pack(fill="both", expand=True)
+        left = ttk.Frame(body)
+        right = ttk.Frame(body, padding=(10, 0, 0, 0))
+        body.add(left, weight=4)
+        body.add(right, weight=1)
+        cols = ("active", "name", "session", "label", "note", "auth")
+        tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
+        for key, text, width in (
+            ("active", "", 28), ("name", "Name", 130), ("session", "CLI", 75),
+            ("label", "Label", 180), ("note", "Note", 180), ("auth", "Credentials", 100),
+        ):
+            tree.heading(key, text=text)
+            tree.column(key, width=width, stretch=key in {"name", "label", "note"},
+                        anchor="center" if key in {"active", "session", "auth"} else "w")
+        tree.tag_configure("active", foreground="#2962ff", font=("Segoe UI", 9, "bold"))
+        tree.tag_configure("running", foreground="#2e7d32")
+        tree.tag_configure("missing", foreground="#c62828")
+        scrollbar = ttk.Scrollbar(left, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="left", fill="y")
+
+        W = {"width": 21}
+        buttons: list[ttk.Button] = []
+        def add_button(text: str, command: Any) -> None:
+            button = ttk.Button(right, text=text, command=command, **W)
+            button.pack(fill="x", pady=2)
+            buttons.append(button)
+        add_button("Refresh", lambda p=provider: self.refresh_provider(p))
+        if provider == "claude":
+            add_button("Add / Login Account", self.add_claude_profile)
+            add_button("Launch CLI Session", self.launch_claude_profile)
+            add_button("Stop Selected Session", lambda: self.stop_provider_session("claude"))
+        else:
+            add_button("Import Current Account", self.import_antigravity_profile)
+            add_button("Add / Login Account", self.add_antigravity_profile)
+            add_button("Launch Active CLI", self.launch_active_antigravity)
+            add_button("Switch && Launch", self.switch_antigravity_profile)
+            add_button("Stop Antigravity", self.stop_antigravity_sessions)
+        ttk.Separator(right, orient="horizontal").pack(fill="x", pady=(7, 4))
+        add_button("Rename Profile", lambda p=provider: self.rename_provider_profile(p))
+        add_button("Edit Note", lambda p=provider: self.edit_provider_note(p))
+        add_button("Remove Profile", lambda p=provider: self.remove_provider_profile(p))
+        ttk.Separator(right, orient="horizontal").pack(fill="x", pady=(7, 4))
+        add_button("Run Provider Doctor", lambda p=provider: self.run_provider_doctor(p))
+        if provider == "antigravity":
+            add_button("Hello", None)
+
+        self.provider_tabs[provider] = {
+            "frame": frame, "tree": tree, "status": status, "buttons": buttons,
+            "profiles": [],
+        }
+
+    def _provider_selected(self, provider: str) -> Optional[ProfileRecord]:
+        tab = self.provider_tabs[provider]
+        tree: ttk.Treeview = tab["tree"]
+        selected = tree.selection()
+        if not selected:
+            return None
+        name = str(tree.item(selected[0], "values")[1])
+        return next((row for row in tab["profiles"] if row.name == name), None)
+
+    def _provider_note(self, provider: str, name: str) -> str:
+        group = self.provider_meta.get(provider)
+        if not isinstance(group, dict):
+            return ""
+        entry = group.get(name)
+        return str(entry.get("note") or "") if isinstance(entry, dict) else ""
+
+    def refresh_provider(self, provider: str, select_name: Optional[str] = None) -> None:
+        tab = self.provider_tabs.get(provider)
+        if not tab:
+            return
+        tab["status"].set("Refreshing…")
+        def worker() -> None:
+            try:
+                rows = self.provider_engine.list_profiles(provider)
+                version = cli_version(provider)
+                self.root.after(0, lambda: self._apply_provider_rows(provider, rows, version, select_name))
+            except Exception as exc:
+                self.root.after(0, lambda e=str(exc): tab["status"].set(f"Error: {e}"))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_provider_rows(self, provider: str, rows: list[ProfileRecord],
+                             version: Optional[str], select_name: Optional[str]) -> None:
+        tab = self.provider_tabs[provider]
+        tab["profiles"] = rows
+        tree: ttk.Treeview = tab["tree"]
+        current = select_name
+        if current is None:
+            selected = tree.selection()
+            if selected:
+                current = str(tree.item(selected[0], "values")[1])
+        tree.delete(*tree.get_children())
+        for row in rows:
+            running = tracked_session_running(provider, row.name) if provider == "claude" else bool(antigravity_pids()) and row.active
+            tags: list[str] = []
+            if row.active:
+                tags.append("active")
+            if running:
+                tags.append("running")
+            if not row.credentials_present:
+                tags.append("missing")
+            iid = tree.insert("", "end", values=(
+                "●" if row.active else "", row.name, "Running" if running else "—",
+                row.label or "", self._provider_note(provider, row.name),
+                "Ready" if row.credentials_present else "Missing",
+            ), tags=tuple(tags))
+            if row.name == current:
+                tree.selection_set(iid)
+                tree.see(iid)
+        runtime = f"AISW {self.provider_engine.mode}"
+        cli = version or "CLI not installed"
+        tab["status"].set(f"{cli}  •  {runtime}  •  {len(rows)} profile(s)")
+
+    @staticmethod
+    def _ask_profile_identity(title: str) -> Optional[tuple[str, Optional[str]]]:
+        name = simpledialog.askstring(APP_TITLE, f"Profile name for {title}:\n"
+                                                  "A-Z, 0-9, hyphen, underscore; max 32",
+                                      parent=None)
+        if not name:
+            return None
+        name = name.strip()
+        if not _valid_name(name):
+            messagebox.showerror(APP_TITLE, "Invalid name. Use only A-Z, 0-9, - and _ (max 32).")
+            return None
+        label = simpledialog.askstring(APP_TITLE, "Optional account label or email:", parent=None)
+        return name, label.strip() if label and label.strip() else None
+
+    def add_claude_profile(self) -> None:
+        if not self._ensure_provider_cli("claude"):
+            return
+        identity = self._ask_profile_identity("Claude Code")
+        if not identity:
+            return
+        name, label = identity
+        profile_dir = AISW_HOME / "profiles" / "claude" / name
+        if profile_dir.exists():
+            messagebox.showerror(APP_TITLE, f"Claude profile '{name}' already exists.")
+            return
+        def work() -> str:
+            profile_dir.mkdir(parents=True, exist_ok=False)
+            try:
+                run_provider_login("claude", name, profile_dir=profile_dir)
+                self.provider_engine.register_claude(name, label)
+            except Exception:
+                credentials = profile_dir / ".credentials.json"
+                if not credentials.exists():
+                    shutil.rmtree(profile_dir, ignore_errors=True)
+                raise
+            return name
+        self._run_async(work, lambda selected: self.refresh_provider("claude", selected),
+                        busy_msg=f"Waiting for Claude login for '{name}'…")
+
+    def launch_claude_profile(self) -> None:
+        if not self._ensure_provider_cli("claude"):
+            return
+        selected = self._provider_selected("claude")
+        if not selected:
+            messagebox.showinfo(APP_TITLE, "Select a Claude profile first.")
+            return
+        if not selected.credentials_present:
+            messagebox.showerror(APP_TITLE, "Selected Claude profile has no saved credentials.")
+            return
+        workspace = None
+        if messagebox.askyesno(APP_TITLE, "Choose a workspace folder?\nNo uses your home folder."):
+            from tkinter import filedialog
+            workspace = filedialog.askdirectory(title="Choose Claude workspace") or None
+        try:
+            launch_provider_cli("claude", selected.name, f"Claude: {selected.label or selected.name}",
+                                workspace, profile_dir=AISW_HOME / "profiles" / "claude" / selected.name)
+            self.root.after(1200, lambda: self.refresh_provider("claude", selected.name))
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, str(exc))
+
+    def stop_provider_session(self, provider: str) -> None:
+        selected = self._provider_selected(provider)
+        if not selected:
+            messagebox.showinfo(APP_TITLE, "Select a profile first.")
+            return
+        if not stop_tracked_session(provider, selected.name):
+            messagebox.showerror(APP_TITLE, "Session did not stop; no profile data was changed.")
+        self.refresh_provider(provider, selected.name)
+
+    def import_antigravity_profile(self) -> None:
+        if not self._ensure_provider_cli("antigravity"):
+            return
+        if antigravity_pids():
+            messagebox.showerror(APP_TITLE, "Close or stop Antigravity before importing its login.")
+            return
+        identity = self._ask_profile_identity("Google / Antigravity")
+        if not identity:
+            return
+        name, label = identity
+        self._run_async(
+            lambda: (self.provider_engine.import_antigravity(name, label), name)[1],
+            lambda selected: self.refresh_provider("antigravity", selected),
+            busy_msg=f"Importing Google account '{name}'…",
+        )
+
+    def add_antigravity_profile(self) -> None:
+        if not self._ensure_provider_cli("antigravity"):
+            return
+        identity = self._ask_profile_identity("Google / Antigravity")
+        if not identity:
+            return
+        name, label = identity
+        if not messagebox.askyesno(
+            APP_TITLE,
+            "Antigravity will open in a terminal. Sign out there if needed, sign in to the new "
+            "Google account, then exit the terminal. The prior account will be restored afterward.\n\nContinue?",
+        ):
+            return
+        def work() -> str:
+            stop_all_antigravity()
+            engine = self.provider_engine.fallback
+            before = engine._capture_antigravity()
+            engine.clear_live_antigravity_login()
+            def login_complete() -> bool:
+                try:
+                    current = engine._capture_antigravity()
+                except Exception:
+                    return False
+                return bool(current.secret)
+            try:
+                run_provider_login("antigravity", name, success_probe=login_complete)
+                stop_all_antigravity()
+                self.provider_engine.import_antigravity(name, label)
+            finally:
+                if antigravity_pids():
+                    stop_all_antigravity()
+                engine._restore_live_antigravity(before)
+            return name
+        self._run_async(work, lambda selected: self.refresh_provider("antigravity", selected),
+                        busy_msg=f"Waiting for Google login for '{name}'…")
+
+    def switch_antigravity_profile(self) -> None:
+        if not self._ensure_provider_cli("antigravity"):
+            return
+        selected = self._provider_selected("antigravity")
+        if not selected:
+            messagebox.showinfo(APP_TITLE, "Select a Google profile first.")
+            return
+        running = antigravity_pids()
+        if running and not messagebox.askyesno(
+            APP_TITLE,
+            f"{len(running)} Antigravity process(es) are running. Stop them, switch to "
+            f"'{selected.label or selected.name}', then launch a fresh session?",
+        ):
+            return
+        def work() -> str:
+            stop_all_antigravity()
+            self.provider_engine.sync_active_antigravity()
+            self.provider_engine.switch_antigravity(selected.name)
+            launch_provider_cli("antigravity", selected.name,
+                                f"Google / Antigravity: {selected.label or selected.name}")
+            return selected.name
+        self._run_async(work, lambda name: self.refresh_provider("antigravity", name),
+                        busy_msg=f"Switching Google account to '{selected.name}'…")
+
+    def launch_active_antigravity(self) -> None:
+        if not self._ensure_provider_cli("antigravity"):
+            return
+        selected = self._provider_selected("antigravity")
+        if not selected:
+            messagebox.showinfo(APP_TITLE, "Select the active Google profile first.")
+            return
+        if not selected.active:
+            messagebox.showinfo(
+                APP_TITLE,
+                f"'{selected.label or selected.name}' is not active. Use 'Switch & Launch' first.",
+            )
+            return
+        engine = self.provider_engine.fallback
+        live = engine._capture_antigravity().secret
+        managed = engine._managed_secret(selected.name)
+        if not live or not managed or engine._secret_identity(live) != engine._secret_identity(managed):
+            messagebox.showerror(
+                APP_TITLE,
+                "Live Antigravity credentials do not match the selected active profile. "
+                "No terminal was launched.",
+            )
+            return
+        try:
+            launch_provider_cli(
+                "antigravity", selected.name,
+                f"Google / Antigravity: {selected.label or selected.name}",
+            )
+            self.root.after(1200, lambda: self.refresh_provider("antigravity", selected.name))
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, str(exc))
+
+    def stop_antigravity_sessions(self) -> None:
+        try:
+            stop_all_antigravity()
+            self.refresh_provider("antigravity")
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, str(exc))
+
+    def rename_provider_profile(self, provider: str) -> None:
+        selected = self._provider_selected(provider)
+        if not selected:
+            messagebox.showinfo(APP_TITLE, "Select a profile first.")
+            return
+        if provider == "claude" and tracked_session_running(provider, selected.name):
+            messagebox.showerror(APP_TITLE, "Stop this Claude session before renaming its profile.")
+            return
+        if provider == "antigravity" and antigravity_pids():
+            messagebox.showerror(APP_TITLE, "Stop Antigravity before renaming a profile.")
+            return
+        new = simpledialog.askstring(APP_TITLE, f"New name for '{selected.name}':",
+                                     initialvalue=selected.name, parent=self.root)
+        if not new or new.strip() == selected.name:
+            return
+        new = new.strip()
+        if not _valid_name(new):
+            messagebox.showerror(APP_TITLE, "Invalid profile name.")
+            return
+        def work() -> str:
+            self.provider_engine.rename(provider, selected.name, new)
+            meta = _load_json(PROVIDER_META_FILE)
+            group = meta.get(provider)
+            if isinstance(group, dict) and selected.name in group:
+                group[new] = group.pop(selected.name)
+                _save_json(PROVIDER_META_FILE, meta)
+                self.provider_meta = meta
+            return new
+        self._run_async(work, lambda name: self.refresh_provider(provider, name), busy_msg="Renaming…")
+
+    def edit_provider_note(self, provider: str) -> None:
+        selected = self._provider_selected(provider)
+        if not selected:
+            messagebox.showinfo(APP_TITLE, "Select a profile first.")
+            return
+        note = simpledialog.askstring(APP_TITLE, f"Note for '{selected.name}':",
+                                      initialvalue=self._provider_note(provider, selected.name),
+                                      parent=self.root)
+        if note is None:
+            return
+        meta = _load_json(PROVIDER_META_FILE)
+        group = meta.setdefault(provider, {})
+        group.setdefault(selected.name, {})["note"] = note.strip()
+        if not _save_json(PROVIDER_META_FILE, meta):
+            messagebox.showerror(APP_TITLE, "Could not save profile note.")
+            return
+        self.provider_meta = meta
+        self.refresh_provider(provider, selected.name)
+
+    def remove_provider_profile(self, provider: str) -> None:
+        selected = self._provider_selected(provider)
+        if not selected:
+            messagebox.showinfo(APP_TITLE, "Select a profile first.")
+            return
+        if provider == "claude" and tracked_session_running(provider, selected.name):
+            messagebox.showerror(APP_TITLE, "Stop this Claude session before removing its profile.")
+            return
+        if provider == "antigravity" and antigravity_pids():
+            messagebox.showerror(APP_TITLE, "Stop Antigravity before removing a profile.")
+            return
+        if not messagebox.askyesno(APP_TITLE, f"Remove '{selected.label or selected.name}'?\n"
+                                              "A recoverable AISW backup will be created."):
+            return
+        self._run_async(
+            lambda: self.provider_engine.remove(provider, selected.name),
+            lambda _: self.refresh_provider(provider), busy_msg="Creating backup and removing profile…",
+        )
+
+    def run_provider_doctor(self, provider: str) -> None:
+        try:
+            result = self.provider_engine.doctor()
+            rows = self.provider_engine.list_profiles(provider)
+            messagebox.showinfo(APP_TITLE, json.dumps({
+                "provider": provider, "runtime": self.provider_engine.mode,
+                "profiles": len(rows), "cli": cli_version(provider), "doctor": result,
+            }, indent=2))
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, str(exc))
+
+    def install_provider(self, provider: str) -> None:
+        source = "Anthropic WinGet/official installer" if provider == "claude" else "antigravity.google official installer"
+        if not messagebox.askyesno(APP_TITLE, f"Install or upgrade {provider} CLI from {source}?\n"
+                                              "A visible installer window will open."):
+            return
+        self._run_async(lambda: install_provider_cli(provider),
+                        lambda msg: (messagebox.showinfo(APP_TITLE, msg), self.refresh_provider(provider)),
+                        busy_msg=f"Installing {provider} CLI…")
+
+    def _ensure_provider_cli(self, provider: str) -> bool:
+        if cli_version(provider):
+            return True
+        display = "Claude Code" if provider == "claude" else "Google Antigravity"
+        if messagebox.askyesno(
+            APP_TITLE,
+            f"{display} CLI is not installed or runnable. Install it now from the official source?",
+        ):
+            self.install_provider(provider)
+        return False
+
+    def _start_update_check(self) -> None:
+        cache = _load_json(UPDATE_CACHE_FILE)
+        checked = cache.get("checked_at")
+        if isinstance(checked, (int, float)) and time.time() - float(checked) < 86400:
+            return
+        def worker() -> None:
+            try:
+                release = latest_release()
+                fresh = _load_json(UPDATE_CACHE_FILE)
+                fresh.update({"checked_at": time.time(), "latest": release["tag"]})
+                _save_json(UPDATE_CACHE_FILE, fresh)
+                current = self.provider_engine.probe.version if self.provider_engine.mode == "external" else "0.0.0"
+                attempted = fresh.get("attempted_tag")
+                if parse_semver(release["tag"]) > parse_semver(current) and attempted != release["tag"]:
+                    self.root.after(0, lambda: self._offer_aisw_update(release))
+            except Exception:
+                # Update checks are advisory and stay silent while offline.
+                return
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _offer_aisw_update(self, release: dict[str, Any]) -> None:
+        if not messagebox.askyesno(
+            APP_TITLE,
+            f"AISW {release['tag']} is available. Download from the official GitHub release, "
+            "verify its published SHA-256, probe it, and keep the current shim as rollback?",
+        ):
+            return
+        install_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "Programs" / "aisw"
+        def work() -> dict[str, Any]:
+            receipt = install_release(release, install_dir)
+            cache = _load_json(UPDATE_CACHE_FILE)
+            cache.update({"attempted_tag": release["tag"], "attempted_at": time.time(),
+                          "status": receipt.get("status")})
+            _save_json(UPDATE_CACHE_FILE, cache)
+            return receipt
+        def done(receipt: dict[str, Any]) -> None:
+            status = receipt.get("status")
+            if status == "PASS":
+                messagebox.showinfo(APP_TITLE, f"AISW {release['tag']} installed and verified. Restart KalikotAISW.")
+            else:
+                messagebox.showwarning(
+                    APP_TITLE,
+                    f"AISW {release['tag']} passed SHA-256 verification but Windows blocked its runtime probe.\n\n"
+                    "The Codex/Claude/Google Python fallback remains active. Status: PARTIAL.",
+                )
+        self._run_async(work, done, busy_msg=f"Updating AISW to {release['tag']}…")
+
     # -----------------------------------------------------------------
     # Busy / helpers
     # -----------------------------------------------------------------
@@ -1012,6 +1532,10 @@ class ProfileSwitcherApp:
                     self.btn_launch, self.btn_stop, self.btn_cli, self.btn_pool):
             try: btn.state([state])
             except (tk.TclError, AttributeError): pass
+        for tab in self.provider_tabs.values():
+            for btn in tab.get("buttons", []):
+                try: btn.state([state])
+                except (tk.TclError, AttributeError): pass
         if msg:
             self.status_var.set(msg)
 
@@ -1407,13 +1931,7 @@ class ProfileSwitcherApp:
 
         def work() -> str:
             if stop_first:
-                _kill_codex()
-                # Make sure Codex is FULLY stopped before we touch auth.json,
-                # so we never swap credentials under a live process.
-                for _ in range(12):
-                    if not _is_codex_running():
-                        break
-                    time.sleep(0.3)
+                _stop_codex_and_prove()
 
             # ── KEY FIX ──────────────────────────────────────────────────
             # Save the OUTGOING profile's current live tokens back into its aisw
@@ -1422,8 +1940,10 @@ class ProfileSwitcherApp:
             # the stored snapshot becomes stale and switching back to this profile
             # later loads a dead token → "session has ended" → kill.
             if outgoing and outgoing != sel.name and _live_matches_profile(outgoing):
-                run_aisw(["add", "codex", outgoing, "--from-live", "--yes",
-                          "--non-interactive", "--quiet"])
+                rc0, out0, err0 = run_aisw(["add", "codex", outgoing, "--from-live", "--yes",
+                                            "--non-interactive", "--quiet"])
+                if rc0 != 0:
+                    raise RuntimeError(err0 or out0 or "Could not save outgoing Codex credentials")
 
             # Account is CHANGING — wipe ALL heartbeat threads so the new account
             # doesn't try to reconnect the previous account's threads (which kills
@@ -1476,11 +1996,7 @@ class ProfileSwitcherApp:
         def work() -> str:
             # 1 — fully close Codex, then wait for it to actually exit
             if _is_codex_running():
-                _kill_codex()
-                for _ in range(12):
-                    if not _is_codex_running():
-                        break
-                    time.sleep(0.3)
+                _stop_codex_and_prove()
             time.sleep(2)   # settle
 
             # 2 — switch account (same safe handling as Switch Profile)
@@ -1488,8 +2004,10 @@ class ProfileSwitcherApp:
             #   • wipe heartbeat threads so the new account doesn't reconnect old ones
             #   • aisw use → switch; then repair config.toml if aisw misplaced the key
             if outgoing and outgoing != target_name and _live_matches_profile(outgoing):
-                run_aisw(["add", "codex", outgoing, "--from-live", "--yes",
-                          "--non-interactive", "--quiet"])
+                rc0, out0, err0 = run_aisw(["add", "codex", outgoing, "--from-live", "--yes",
+                                            "--non-interactive", "--quiet"])
+                if rc0 != 0:
+                    raise RuntimeError(err0 or out0 or "Could not save outgoing Codex credentials")
             _clear_all_heartbeats()
             rc, out, err = run_aisw(["use", "codex", target_name, "--non-interactive", "--quiet"])
             if rc != 0:
@@ -1600,11 +2118,22 @@ class ProfileSwitcherApp:
         def work() -> str:
             # Stop Codex first so it doesn't hold the file open
             if _is_codex_running():
-                _kill_codex()
-                for _ in range(12):
-                    if not _is_codex_running():
-                        break
-                    time.sleep(0.3)
+                _stop_codex_and_prove()
+            # Persist the latest rotated token before clearing the live login.
+            if active:
+                if not _live_matches_profile(active.name):
+                    raise RuntimeError(
+                        "Live Codex login does not match the active AISW profile. "
+                        "Use 'Save Current As…' before preparing another login."
+                    )
+                rc0, out0, err0 = run_aisw([
+                    "add", "codex", active.name, "--from-live", "--yes",
+                    "--non-interactive", "--quiet",
+                ])
+                if rc0 != 0 or not _live_matches_profile(active.name):
+                    raise RuntimeError(
+                        err0 or out0 or "Could not verify the active Codex profile snapshot"
+                    )
             # You're about to log into a DIFFERENT account — wipe the old account's
             # heartbeat threads so the fresh login doesn't inherit + reconnect them
             # (cross-account reconnect = the 'session has ended' kill on fresh logins).

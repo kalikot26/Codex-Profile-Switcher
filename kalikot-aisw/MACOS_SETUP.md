@@ -1,5 +1,10 @@
 # KalikotAISW on macOS
 
+> **Current support boundary:** Codex behavior remains available on macOS. The
+> new Claude and Google/Antigravity account workflows are Windows-first and have
+> not completed Mac Keychain and terminal validation. Do not treat the Windows
+> Credential Manager implementation as macOS provider support.
+
 The switching engine (`aisw`) is fully cross-platform, so only this GUI needed a
 port. It now runs on Windows **and** macOS from one `gui/app.py`. This guide is
 written so a Codex/AI agent (or you) can finish setup on the Mac.

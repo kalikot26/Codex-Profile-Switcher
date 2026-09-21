@@ -7,8 +7,8 @@
 set -e
 cd "$(dirname "$0")"
 
-echo "==> Installing build dependencies (pyinstaller, pystray, Pillow)…"
-python3 -m pip install --quiet --upgrade pyinstaller pystray Pillow
+echo "==> Installing pinned build dependencies…"
+python3 -m pip install --quiet -r requirements-build.txt
 
 echo "==> Building app bundle…"
 python3 -m PyInstaller \
