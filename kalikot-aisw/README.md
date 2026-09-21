@@ -45,7 +45,8 @@ are not yet verified there. See [MACOS_SETUP.md](MACOS_SETUP.md).
 1. Open the relevant provider tab.
 2. If its CLI is missing, select **Install / Upgrade CLI**. The app shows a
    confirmation and runs the official installer visibly.
-3. Add or import an account.
+3. Add or import an account. Enter only a local profile name; KalikotAISW derives
+   the email label from provider-owned OAuth metadata when available.
 4. Launch the selected CLI profile.
 
 Claude profiles are independent. You may run several Claude accounts at the

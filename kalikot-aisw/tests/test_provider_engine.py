@@ -81,6 +81,17 @@ class RegistryTests(ProviderEngineBase):
         self.assertTrue(record.credentials_present)
         self.assertEqual(record.label, "Work Claude")
 
+    def test_claude_label_is_detected_from_oauth_metadata(self) -> None:
+        profile = self.aisw / "profiles" / "claude" / "work"
+        profile.mkdir(parents=True)
+        (profile / ".credentials.json").write_text('{"claudeAiOauth":{"accessToken":"opaque"}}', encoding="utf-8")
+        (profile / "oauth-account.json").write_text(
+            '{"emailAddress":"Detected@Example.com","organizationUuid":"org"}',
+            encoding="utf-8",
+        )
+        record = self.engine.register_claude("work")
+        self.assertEqual(record.label, "detected@example.com")
+
 
 class AntigravityTests(ProviderEngineBase):
     LIVE_SECRET_A = '{"email":"a@example.com","token":{"refresh_token":"secret-a"}}'
@@ -97,8 +108,9 @@ class AntigravityTests(ProviderEngineBase):
 
     def test_import_stores_secret_only_in_managed_keyring(self) -> None:
         self.set_live(self.LIVE_SECRET_A, "a")
-        record = self.engine.import_antigravity("a", "Account A")
+        record = self.engine.import_antigravity("a")
         self.assertTrue(record.credentials_present)
+        self.assertEqual(record.label, "a@example.com")
         root = self.aisw / "profiles" / "antigravity" / "a"
         self.assertFalse((root / "keyring-secret.json").exists())
         self.assertEqual(self.store.read("aisw", "profile:agy:a"), self.LIVE_SECRET_A)
@@ -171,6 +183,7 @@ class ContractTests(unittest.TestCase):
         two = json.dumps({"token": {"access_token": "two"}, "id_token": f"y.{payload}.y"})
         self.assertEqual(pe.FallbackEngine._secret_identity(one),
                          pe.FallbackEngine._secret_identity(two))
+        self.assertEqual(pe._find_email(json.loads(one)), "person@example.com")
 
     @mock.patch("provider_engine._run_json")
     def test_runtime_falls_back_on_malformed_capabilities(self, run: mock.Mock) -> None:

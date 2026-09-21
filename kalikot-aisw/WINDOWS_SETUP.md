@@ -94,7 +94,8 @@ runs it visibly. It does not execute an opaque `irm | iex` pipeline.
 
 1. Open **Claude Code**.
 2. Select **Add / Login Account**.
-3. Enter a profile name and optional label.
+3. Enter a profile name. The email label is detected from Claude OAuth metadata
+   after login; no separate label prompt is shown.
 4. Complete browser login in the terminal and let the login command finish.
 5. Select the profile and choose **Launch CLI Session**.
 
@@ -112,6 +113,9 @@ To save the account currently signed into `agy`:
 1. Exit every Antigravity terminal.
 2. Select **Import Current Account**.
 3. Name the profile.
+
+The Google email label is detected from the Antigravity ID token; no separate
+label prompt is shown.
 
 To add another account:
 

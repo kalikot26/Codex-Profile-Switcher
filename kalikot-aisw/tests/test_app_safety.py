@@ -81,6 +81,11 @@ class UiShapeTests(unittest.TestCase):
         self.assertFalse(instance._ensure_provider_cli("antigravity"))
         instance.install_provider.assert_called_once_with("antigravity")
 
+    @mock.patch("app.simpledialog.askstring", return_value="work")
+    def test_profile_identity_prompt_does_not_ask_for_label(self, ask: mock.Mock) -> None:
+        self.assertEqual(app.ProfileSwitcherApp._ask_profile_identity("Claude Code"), ("work", None))
+        ask.assert_called_once()
+
     @mock.patch("app.launch_provider_cli")
     def test_launch_active_antigravity_requires_matching_identity(self, launch: mock.Mock) -> None:
         instance = app.ProfileSwitcherApp.__new__(app.ProfileSwitcherApp)

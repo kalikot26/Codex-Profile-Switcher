@@ -31,6 +31,7 @@ SUPPORTED_SCHEMA = 2
 FALLBACK_VERSION = "0.3.10-kalikot.1"
 PROVIDERS = ("codex", "claude", "antigravity")
 _VALID_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 LIVE_AGY_SERVICE = "gemini"
 LIVE_AGY_ACCOUNT = "antigravity"
@@ -108,6 +109,53 @@ def _validate_name(name: str) -> None:
             "invalid_profile_name",
             "profile name must use only A-Z, a-z, 0-9, '-' or '_' (max 64)",
         )
+
+
+def _jwt_claims(value: str) -> Optional[Mapping[str, Any]]:
+    if value.count(".") < 2:
+        return None
+    try:
+        payload = value.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8"))
+        return decoded if isinstance(decoded, Mapping) else None
+    except (ValueError, UnicodeError, json.JSONDecodeError):
+        return None
+
+
+def _find_email(value: Any) -> Optional[str]:
+    if isinstance(value, Mapping):
+        for key in ("email", "emailAddress", "email_address", "mail", "primaryEmail"):
+            candidate = value.get(key)
+            if isinstance(candidate, str):
+                candidate = candidate.strip().lower()
+                if len(candidate) <= 320 and _EMAIL_RE.fullmatch(candidate):
+                    return candidate
+        for key in ("id_token", "idToken", "accessToken", "access_token"):
+            token = value.get(key)
+            if isinstance(token, str):
+                claims = _jwt_claims(token)
+                if claims:
+                    email = _find_email(claims)
+                    if email:
+                        return email
+        for nested in value.values():
+            email = _find_email(nested)
+            if email:
+                return email
+    elif isinstance(value, list):
+        for nested in value:
+            email = _find_email(nested)
+            if email:
+                return email
+    return None
+
+
+def _email_from_json_bytes(data: bytes) -> Optional[str]:
+    try:
+        return _find_email(json.loads(data.decode("utf-8")))
+    except (UnicodeError, json.JSONDecodeError):
+        return None
 
 
 def _chmod_private(path: Path, directory: bool = False) -> None:
@@ -297,6 +345,30 @@ class FallbackEngine:
                          "use", "rename", "remove", "doctor", "verify"],
         }
 
+    def profile_email(self, provider: str, name: str) -> Optional[str]:
+        _validate_provider(provider)
+        _validate_name(name)
+        if provider == "antigravity":
+            secret = self._managed_secret(name)
+            if not secret:
+                return None
+            try:
+                return _find_email(json.loads(secret))
+            except json.JSONDecodeError:
+                return None
+        if provider == "claude":
+            root = _profile_dir(provider, name)
+            for filename in ("oauth-account.json", ".claude.json", ".credentials.json"):
+                path = root / filename
+                try:
+                    if path.is_file():
+                        email = _email_from_json_bytes(path.read_bytes())
+                        if email:
+                            return email
+                except OSError:
+                    continue
+        return None
+
     def list_profiles(self, provider: str) -> list[ProfileRecord]:
         _validate_provider(provider)
         config = load_config()
@@ -311,10 +383,11 @@ class FallbackEngine:
         for name in sorted(names, key=str.casefold):
             meta = registered.get(name)
             meta = meta if isinstance(meta, Mapping) else {}
+            stored_label = meta.get("label") if isinstance(meta.get("label"), str) else None
             records.append(ProfileRecord(
                 provider=provider,
                 name=name,
-                label=meta.get("label") if isinstance(meta.get("label"), str) else None,
+                label=stored_label or self.profile_email(provider, name),
                 auth_method=str(meta.get("auth_method") or "o_auth"),
                 credential_backend=str(meta.get("credential_backend") or "file"),
                 active=name == active,
@@ -327,6 +400,7 @@ class FallbackEngine:
         credentials = _profile_dir("claude", name) / ".credentials.json"
         if not credentials.is_file() or credentials.stat().st_size <= 2:
             raise ProviderError("credentials_missing", "Claude login did not produce credentials")
+        label = label or self.profile_email("claude", name)
         with config_lock():
             config = load_config()
             profiles = config["profiles"]["claude"]
@@ -371,6 +445,11 @@ class FallbackEngine:
         if self.store is None:
             raise ProviderError("keyring_unavailable", "Windows Credential Manager is unavailable")
         config = load_config()
+        if label is None:
+            try:
+                label = _find_email(json.loads(snapshot.secret))
+            except json.JSONDecodeError:
+                label = None
         incoming_identity = self._secret_identity(snapshot.secret)
         for existing_name in config["profiles"]["antigravity"]:
             if existing_name == name:

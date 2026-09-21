@@ -1201,8 +1201,7 @@ class ProfileSwitcherApp:
         if not _valid_name(name):
             messagebox.showerror(APP_TITLE, "Invalid name. Use only A-Z, 0-9, - and _ (max 32).")
             return None
-        label = simpledialog.askstring(APP_TITLE, "Optional account label or email:", parent=None)
-        return name, label.strip() if label and label.strip() else None
+        return name, None
 
     def add_claude_profile(self) -> None:
         if not self._ensure_provider_cli("claude"):
