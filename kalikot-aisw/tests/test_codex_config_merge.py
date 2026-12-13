@@ -75,6 +75,18 @@ class NormalizeCodexConfigTests(unittest.TestCase):
             self.assertEqual(self.config.read_bytes(), text.encode("utf-8"))
         self.assertFalse((self.aisw / "live-backups").exists())
 
+    def test_sanitizer_sees_quoted_root_key_and_never_writes_invalid_toml(self) -> None:
+        text = "'cli_auth_credentials_store' = 'file'\n\n[features]\ncli_auth_credentials_store = 'file'\n"
+        self.config.write_bytes(text.encode("utf-8"))
+        self.assertTrue(app._sanitize_codex_config())
+        self.assertEqual(tomllib.loads(self.config.read_text(encoding="utf-8")),
+                         {"cli_auth_credentials_store": "file", "features": {}})
+
+        broken = 'x = """\n[features]\ncli_auth_credentials_store = "file"\n'
+        self.config.write_bytes(broken.encode("utf-8"))
+        self.assertFalse(app._sanitize_codex_config())
+        self.assertEqual(self.config.read_bytes(), broken.encode("utf-8"))
+
     def test_switch_normalizes_before_calling_aisw(self) -> None:
         self.config.write_bytes(CONFIG.encode("utf-8"))
         seen = []

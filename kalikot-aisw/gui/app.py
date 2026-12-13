@@ -285,7 +285,7 @@ def _sanitize_codex_config() -> bool:
             section = s
             out.append(line)
             continue
-        if "=" in s and s.split("=", 1)[0].strip() == KEY:
+        if "=" in s and s.split("=", 1)[0].strip().strip("'\"") == KEY:
             value = s.split("=", 1)[1].strip()
             if section == "":
                 has_toplevel = True
@@ -308,10 +308,12 @@ def _sanitize_codex_config() -> bool:
                 break
         out.insert(insert_at, f"{KEY} = {moved_value}")
 
+    new = "\n".join(out).rstrip("\n") + "\n"
     try:
-        path.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8")
+        tomllib.loads(new.removeprefix("﻿"))     # never write a config Codex can't load
+        path.write_text(new, encoding="utf-8")
         return True
-    except OSError:
+    except (OSError, tomllib.TOMLDecodeError):
         return False
 
 
