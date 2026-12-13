@@ -538,6 +538,10 @@ def _normalize_codex_config() -> None:
             continue
         try:
             header = tomllib.loads(line)
+            # A real header starts a statement, so everything before it parses; a
+            # "[…]" line inside a multiline string or array leaves that prefix open.
+            # ponytail: one prefix parse per header candidate, fine for config-sized files
+            tomllib.loads("".join(lines[:i]))
         except tomllib.TOMLDecodeError:
             continue                            # not a table header
         if len(header) != 1:

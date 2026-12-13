@@ -59,6 +59,15 @@ class NormalizeCodexConfigTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), NORMALIZED.encode("utf-8"))
         self.assertEqual(len(list((self.aisw / "live-backups").glob("*/config.toml"))), 1)
 
+    def test_ignores_header_lookalikes_inside_multiline_values(self) -> None:
+        text = ('developer_instructions = """\n[plugins]\n[plugins.fake]\n"""\n'
+                "args = [\n[\"x\"],\n]\n"
+                '[plugins."a@b"]\nenabled = true\n')
+        self.config.write_bytes(text.encode("utf-8"))
+        app._normalize_codex_config()
+        self.assertEqual(self.config.read_bytes(),
+                         text.replace('[plugins."a@b"]', '[plugins]\n[plugins."a@b"]').encode("utf-8"))
+
     def test_leaves_invalid_or_unchanged_configs_alone(self) -> None:
         for text in ("model = \n", '[plugins]\n[plugins."a@b"]\nenabled = true\n'):
             self.config.write_bytes(text.encode("utf-8"))
