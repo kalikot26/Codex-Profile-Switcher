@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -34,6 +35,7 @@ from provider_engine import (
     FallbackEngine,
     ProfileRecord,
     ProviderEngine,
+    _atomic_write,
     install_release,
     latest_release,
     parse_semver,
@@ -283,7 +285,7 @@ def _sanitize_codex_config() -> bool:
             section = s
             out.append(line)
             continue
-        if "=" in s and s.split("=", 1)[0].strip() == KEY:
+        if "=" in s and s.split("=", 1)[0].strip().strip("'\"") == KEY:
             value = s.split("=", 1)[1].strip()
             if section == "":
                 has_toplevel = True
@@ -306,10 +308,12 @@ def _sanitize_codex_config() -> bool:
                 break
         out.insert(insert_at, f"{KEY} = {moved_value}")
 
+    new = "\n".join(out).rstrip("\n") + "\n"
     try:
-        path.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8")
+        tomllib.loads(new.removeprefix("﻿"))     # never write a config Codex can't load
+        path.write_text(new, encoding="utf-8")
         return True
-    except OSError:
+    except (OSError, tomllib.TOMLDecodeError):
         return False
 
 
@@ -506,6 +510,74 @@ def _run(prefix: list[str], args: list[str], timeout: int = 30) -> tuple[int, st
 
 def run_aisw(args: list[str], timeout: int = 30) -> tuple[int, str, str]:
     return _run(AISW_PREFIX, args, timeout)
+
+
+# aisw >= 0.3.12 merges ~/.codex/config.toml through toml::Spanned, which fails on
+# any implicit top-level table ([a.b] with no [a] header) with "invalid type:
+# string ..., expected a borrowed string" although the file is valid TOML.  Codex
+# writes such tables itself ([marketplaces.*], [plugins."..."], [projects.'...']).
+# Upstream bug: burakdede/aisw src/auth/codex.rs merge_file_store_config.
+def _normalize_codex_config() -> None:
+    """Give each implicit top-level table of config.toml an empty explicit header.
+
+    An empty [a] right before the first [a.…] is the same TOML, so nothing else
+    changes. Idempotent (tables Codex adds later get theirs on the next switch);
+    writes only when a header is added and the parsed data is unchanged, after
+    backing the file up under ~/.aisw/live-backups/.
+    """
+    path = CODEX_HOME / "config.toml"
+    try:
+        text = path.read_bytes().decode("utf-8")
+        before = tomllib.loads(text.removeprefix("\ufeff"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return                                  # missing/broken: aisw reports it
+    bom = "\ufeff" if text.startswith("\ufeff") else ""
+    lines = text[len(bom):].splitlines(keepends=True)
+    explicit: set[str] = set()
+    first_child: dict[str, int] = {}
+    for i, line in enumerate(lines):
+        if not line.lstrip(" \t").startswith("["):
+            continue
+        try:
+            header = tomllib.loads(line)
+            # A real header starts a statement, so everything before it parses; a
+            # "[…]" line inside a multiline string or array leaves that prefix open.
+            # ponytail: one prefix parse per header candidate, fine for config-sized files
+            tomllib.loads("".join(lines[:i]))
+        except tomllib.TOMLDecodeError:
+            continue                            # not a table header
+        if len(header) != 1:
+            continue
+        (key, value), = header.items()
+        if value in ({}, [{}]):                 # [a] or [[a]]
+            explicit.add(key)
+        else:                                   # [a.b…] or [[a.b…]]
+            first_child.setdefault(key, i)
+    missing = sorted(((i, k) for k, i in first_child.items() if k not in explicit),
+                     reverse=True)
+    if not missing:
+        return
+    for i, key in missing:
+        name = key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else json.dumps(key)
+        eol = lines[i][len(lines[i].rstrip("\r\n")):] or "\n"
+        lines.insert(i, f"[{name}]{eol}")
+    new = bom + "".join(lines)
+    try:
+        if tomllib.loads(new.removeprefix("\ufeff")) != before:
+            return
+    except tomllib.TOMLDecodeError:
+        return
+    backup = (AISW_HOME / "live-backups" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+              / "config.toml")
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(path, backup)
+    _atomic_write(path, new.encode("utf-8"))
+
+
+def _aisw_use_codex(name: str) -> tuple[int, str, str]:
+    """`aisw use codex <name>` after making config.toml parseable for aisw."""
+    _normalize_codex_config()
+    return run_aisw(["use", "codex", name, "--non-interactive", "--quiet"])
 
 def run_cdp(args: list[str], timeout: int = 30) -> tuple[int, str, str]:
     return _run(CDP_PREFIX, args, timeout)
@@ -1949,7 +2021,7 @@ class ProfileSwitcherApp:
             # the new session). Safe: Codex confirmed stopped above.
             _clear_all_heartbeats()
 
-            rc, out, err = run_aisw(["use", "codex", sel.name, "--non-interactive", "--quiet"])
+            rc, out, err = _aisw_use_codex(sel.name)
             if rc != 0:
                 raise RuntimeError(err or out or "aisw use failed")
             # aisw may re-inject cli_auth_credentials_store under [features] — repair it
@@ -2008,7 +2080,7 @@ class ProfileSwitcherApp:
                 if rc0 != 0:
                     raise RuntimeError(err0 or out0 or "Could not save outgoing Codex credentials")
             _clear_all_heartbeats()
-            rc, out, err = run_aisw(["use", "codex", target_name, "--non-interactive", "--quiet"])
+            rc, out, err = _aisw_use_codex(target_name)
             if rc != 0:
                 raise RuntimeError(err or out or "aisw use failed")
             _sanitize_codex_config()
